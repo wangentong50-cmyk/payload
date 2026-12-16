@@ -63,7 +63,7 @@ import { getLatestCollectionVersion } from '../../versions/getLatestCollectionVe
 import { buildAfterOperation } from './utilities/buildAfterOperation.js'
 import { buildBeforeOperation } from './utilities/buildBeforeOperation.js'
 import { copyDataWithFreshRowIDs } from './utilities/copyDataWithFreshRowIDs.js'
-import { readUpdateResult } from './utilities/readUpdateResult.js'
+import { readPreviouslyUpdatedDocument } from './utilities/readPreviouslyUpdatedDocument.js'
 import { sanitizeSortQuery } from './utilities/sanitizeSortQuery.js'
 import { updateDocument } from './utilities/update.js'
 
@@ -257,6 +257,7 @@ export const updateOperation = async <
       bulkUpdateData !== null &&
       'deletedAt' in bulkUpdateData &&
       bulkUpdateData.deletedAt != null
+    const isHierarchyTrashAttempt = Boolean(isHierarchyCollection && isTrashAttempt)
 
     // Enforce delete access if performing a soft-delete (trash)
     if (isTrashAttempt && !overrideAccess) {
@@ -346,18 +347,19 @@ export const updateOperation = async <
       let docWithLocales = currentDoc
       const { id } = currentDoc
       const docKey = generateDocumentKey({ id, collectionSlug: collectionConfig.slug })
-      const canSkipRepeatedTrash =
+      const isTrashOnlyUpdate =
         isTrashAttempt &&
         Object.keys(bulkUpdateData).length === 1 &&
         !req.file &&
         !draftArg &&
         !autosave &&
         !publishAllLocalesArg &&
-        !unpublishAllLocalesArg &&
-        hierarchyScope?.hasCompleted({ action: 'trash', docKey })
+        !unpublishAllLocalesArg
+      const shouldSkipUpdate =
+        isTrashOnlyUpdate && hierarchyScope?.hasCompleted({ action: 'trash', docKey })
 
-      if (canSkipRepeatedTrash) {
-        return readUpdateResult<TSlug, TSelect>({
+      if (shouldSkipUpdate) {
+        return readPreviouslyUpdatedDocument<TSlug, TSelect>({
           id,
           collection: collectionConfig,
           depth: depth!,
@@ -370,6 +372,7 @@ export const updateOperation = async <
           showHiddenFields: showHiddenFields!,
         })
       }
+
       let documentTempFilePath: string | undefined
       let documentReq = req
       let rollbackHierarchyTracking: (() => void) | undefined
@@ -383,7 +386,7 @@ export const updateOperation = async <
         rollbackHierarchyTracking = hierarchyScope?.createTrackingRollback()
 
         // Earlier selected ancestors can trash this document before its own turn.
-        if (isHierarchyCollection && isTrashAttempt) {
+        if (isHierarchyTrashAttempt) {
           const latestDoc = await getLatestCollectionVersion<DataFromCollectionSlug<TSlug>>({
             id,
             config: collectionConfig,
@@ -524,11 +527,7 @@ export const updateOperation = async <
         }
         return updatedDoc
       } catch (error) {
-        if (
-          isHierarchyCollection &&
-          isTrashAttempt &&
-          !req.payload.db.bulkOperationsSingleTransaction
-        ) {
+        if (isHierarchyTrashAttempt && !req.payload.db.bulkOperationsSingleTransaction) {
           throw error
         }
 
@@ -568,7 +567,7 @@ export const updateOperation = async <
     const processSequentially =
       req.payload.db.bulkOperationsSingleTransaction ||
       Boolean(collectionConfig.upload && req.file) ||
-      Boolean(isHierarchyCollection && isTrashAttempt)
+      isHierarchyTrashAttempt
     let awaitedDocs: (DataFromCollectionSlug<TSlug> | null)[]
     try {
       if (processSequentially) {
